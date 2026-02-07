@@ -12,13 +12,13 @@ A lightweight tool to strip metadata from MP3 and PNG files inside RenPy game ar
 
 ```bash
 # Basic usage (creates input_cleaned.zip)
-python renpy_cleaner.py game-archive.zip
+python renpy-resource-cleaner.py game-archive.zip
 
 # Specify custom output filename
-python renpy_cleaner.py input.zip output.zip
+python renpy-resource-cleaner.py input.zip output.zip
 
 # Preview changes without modifying files
-python renpy_cleaner.py --dry-run game-archive.zip
+python renpy-resource-cleaner.py --dry-run game-archive.zip
 ```
 
 ## Requirements
