@@ -125,6 +125,9 @@ class RenPyArchiveCleaner:
         
         self.dry_run = dry_run
         self.temp_dir = None
+        # Original ZipInfo entries (filename -> ZipInfo) from the input
+        # archive, used to restore Unix permission bits on repack.
+        self.original_entries = {}
         self.stats = {
             'mp3_total': 0,
             'mp3_success': 0,
@@ -151,8 +154,9 @@ class RenPyArchiveCleaner:
         self.temp_dir = tempfile.mkdtemp(prefix="renpy_clean_")
         print(f"Extracting archive to: {self.temp_dir}")
         
-        # Extract ZIP file
+        # Extract ZIP file, remembering original entry metadata
         with zipfile.ZipFile(self.input_zip, 'r') as zip_ref:
+            self.original_entries = {i.filename: i for i in zip_ref.infolist()}
             zip_ref.extractall(self.temp_dir)
         
         return Path(self.temp_dir)
@@ -215,14 +219,27 @@ class RenPyArchiveCleaner:
         
         print(f"\nCreating output archive: {self.output_zip}")
         
-        # Create ZIP file
+        # Create ZIP file. Entries that existed in the input archive are
+        # rewritten through their original ZipInfo so Unix permission bits
+        # (external_attr) and timestamps survive; plain zipfile.write()
+        # drops the mode bits, which breaks macOS bundles (+x launcher).
         with zipfile.ZipFile(self.output_zip, 'w', zipfile.ZIP_DEFLATED) as zipf:
             for root, dirs, files in os.walk(directory):
                 for file in files:
                     file_path = os.path.join(root, file)
                     # Store with relative path
                     arcname = os.path.relpath(file_path, directory)
-                    zipf.write(file_path, arcname)
+                    arcname = arcname.replace(os.sep, '/')
+                    orig = self.original_entries.get(arcname)
+                    if orig is None:
+                        zipf.write(file_path, arcname)
+                        continue
+                    info = zipfile.ZipInfo(arcname, date_time=orig.date_time)
+                    info.compress_type = zipfile.ZIP_DEFLATED
+                    info.create_system = orig.create_system
+                    info.external_attr = orig.external_attr
+                    with open(file_path, 'rb') as src, zipf.open(info, 'w') as dst:
+                        shutil.copyfileobj(src, dst)
         
         print(f"Archive created successfully: {self.output_zip}")
     
