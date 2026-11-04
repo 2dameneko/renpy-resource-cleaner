@@ -2,12 +2,16 @@
 """
 RenPy Game Archive Cleaner
 Cleans MP3 and PNG files in a RenPy game archive by stripping metadata.
+Supports ZIP (Windows/macOS/itch packages) and tar archives
+(.tar/.tar.gz/.tgz/.tar.bz2, Linux packages).
 Usage: python renpy_cleaner.py input.zip [output.zip]
 """
 
 import os
 import sys
 import argparse
+import io
+import tarfile
 import tempfile
 import zipfile
 import shutil
@@ -310,20 +314,114 @@ class RenPyArchiveCleaner:
             return False
 
 
+class TarArchiveCleaner(RenPyArchiveCleaner):
+    """Tar variant (.tar/.tar.gz/.tgz/.tar.bz2, used by Linux distributions).
+
+    Members are streamed instead of extracted to the filesystem, and every
+    tar header (mode, uid/gid, mtime, uname) is carried over untouched, so
+    Unix permission bits - notably the +x on launcher .sh files - survive
+    even when the tool runs on Windows, where extract/repack would lose
+    them (see RenPy's own warning about repacking Linux dists on Windows).
+    """
+
+    COMPRESSION = {'.tar': '', '.tar.gz': 'gz', '.tgz': 'gz', '.tar.bz2': 'bz2'}
+
+    @classmethod
+    def is_tar(cls, name):
+        name = str(name).lower()
+        return any(name.endswith(sfx) for sfx in cls.COMPRESSION)
+
+    def __init__(self, input_tar, output_tar=None, dry_run=False):
+        super().__init__(input_tar, output_tar, dry_run)
+        if not output_tar:
+            # Path.stem would only strip ".bz2" from ".tar.bz2"; derive the
+            # full archive suffix instead.
+            name = self.input_zip.name.lower()
+            sfx = next((s for s in self.COMPRESSION if name.endswith(s)), '.tar')
+            stem = self.input_zip.name[:-len(sfx)]
+            self.output_zip = self.input_zip.with_name(f"{stem}_cleaned{sfx}")
+
+    def run(self):
+        print(f"RenPy Archive Cleaner (tar)")
+        print(f"{'='*50}")
+        print(f"Input archive: {self.input_zip}")
+        print(f"Output archive: {self.output_zip}")
+        if self.dry_run:
+            print(f"\nDRY RUN MODE - No files will be modified")
+
+        try:
+            if not self.input_zip.exists():
+                raise FileNotFoundError(f"Input file not found: {self.input_zip}")
+            name = self.input_zip.name.lower()
+            comp = next((c for sfx, c in self.COMPRESSION.items() if name.endswith(sfx)), '')
+            out_mode = f"w:{comp}" if comp else "w"
+
+            with tarfile.open(self.input_zip, "r:*") as tin:
+                if self.dry_run:
+                    for ti in tin:
+                        kind = self._cleanable(ti)
+                        if kind:
+                            self.stats[kind + '_total'] += 1
+                            self.stats[kind + '_success'] += 1
+                            print(f"[DRY RUN] Would clean {kind.upper()}: {ti.name}")
+                    return self.print_summary()
+
+                with tarfile.open(self.output_zip, out_mode) as tout:
+                    for ti in tin:
+                        kind = self._cleanable(ti)
+                        if not kind:
+                            tout.addfile(ti, tin.extractfile(ti) if ti.isfile() else None)
+                            continue
+                        self.stats[kind + '_total'] += 1
+                        print(f"Processing {kind.upper()}: {ti.name}")
+                        data = tin.extractfile(ti).read()
+                        with tempfile.TemporaryDirectory() as td:
+                            path = Path(td) / (Path(ti.name).name or "file")
+                            path.write_bytes(data)
+                            cleaner = MP3Cleaner if kind == 'mp3' else PNGCleaner
+                            if cleaner.clean(path):
+                                data = path.read_bytes()
+                                self.stats[kind + '_success'] += 1
+                            else:
+                                self.stats[kind + '_failed'] += 1
+                                print("Failed to clean")
+                        ti.size = len(data)
+                        tout.addfile(ti, io.BytesIO(data))
+
+            print(f"\nArchive created successfully: {self.output_zip}")
+            return self.print_summary()
+
+        except Exception as e:
+            print(f"\nError during processing: {e}", file=sys.stderr)
+            return False
+
+    @staticmethod
+    def _cleanable(ti):
+        if not ti.isfile():
+            return None
+        low = ti.name.lower()
+        if low.endswith('.mp3'):
+            return 'mp3'
+        if low.endswith('.png'):
+            return 'png'
+        return None
+
+
 def main():
     """Main function to handle command line arguments."""
     parser = argparse.ArgumentParser(
         description='Clean MP3 and PNG files in a RenPy game archive by stripping metadata.'
     )
-    parser.add_argument('input', help='Input ZIP archive file')
-    parser.add_argument('output', nargs='?', help='Output ZIP archive file (optional)')
+    parser.add_argument('input', help='Input archive file (.zip, .tar, .tar.gz/.tgz, .tar.bz2)')
+    parser.add_argument('output', nargs='?', help='Output archive file (optional)')
     parser.add_argument('--dry-run', action='store_true', 
                        help='Show what would be cleaned without making changes')
     
     args = parser.parse_args()
     
-    # Create cleaner instance and run
-    with RenPyArchiveCleaner(args.input, args.output, args.dry_run) as cleaner:
+    # Create cleaner instance and run (tar support: Linux distributions)
+    cls = TarArchiveCleaner if TarArchiveCleaner.is_tar(args.input) else RenPyArchiveCleaner
+    with cls(args.input, args.output, args.dry_run) as cleaner:
         success = cleaner.run()
     
     # Exit with appropriate code
