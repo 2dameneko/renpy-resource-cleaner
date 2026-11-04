@@ -58,7 +58,12 @@ class MP3Cleaner:
             
             # Save the cleaned file (this doesn't re-encode the audio data)
             audio.save()
-            
+
+            # mutagen's delete() leaves an empty ID3v2 header stub (and may
+            # keep an ID3v1 trailer); drop those leftovers byte-wise so the
+            # file starts directly with MPEG audio frames.
+            MP3Cleaner._strip_id3_headers(Path(file_path))
+
             # Verify the file was saved correctly
             if not file_path.exists():
                 print(f"Error: Failed to save cleaned file: {file_path}")
@@ -69,6 +74,42 @@ class MP3Cleaner:
         except Exception as e:
             print(f"Error processing {file_path}: {e}")
             return False
+
+    @staticmethod
+    def _strip_id3_headers(file_path):
+        """
+        Remove leading ID3v2 headers and trailing ID3v1 tags at the byte
+        level. An ID3v2 header is stripped only when it carries no frames:
+        everything between the fixed 10-byte header and the first MPEG
+        frame sync is zero padding (this is what mutagen's delete() leaves
+        behind; note its size field may not match the padding actually
+        written, so the declared size is not trusted). Frame IDs are ASCII
+        and never collide with the 0xFFE* sync, making the check safe.
+
+        Args:
+            file_path (Path): Path to the MP3 file to rewrite
+        """
+        try:
+            data = file_path.read_bytes()
+            start = 0
+            while data[start:start + 3] == b"ID3":
+                j = k = start + 10
+                while k < len(data) and data[k] == 0:
+                    k += 1
+                if k == j or k >= len(data):  # no padding or truncated
+                    break
+                if not (data[k] == 0xFF and k + 1 < len(data)
+                        and data[k + 1] & 0xE0 == 0xE0):
+                    break
+                start = k
+            end = len(data)
+            if end - start > 128 and data[end - 128:end - 125] == b"TAG":
+                end -= 128
+            if start == 0 and end == len(data):
+                return
+            file_path.write_bytes(data[start:end])
+        except Exception as e:
+            print(f"Warning: could not strip ID3 headers from {file_path}: {e}")
 
 
 class PNGCleaner:
